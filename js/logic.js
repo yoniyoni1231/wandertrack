@@ -218,8 +218,8 @@ function checkIn(state, iso2, dateISO) {
   const date = dateISO || todayISO();
   const cur = currentStay(state.stays);
   if (cur && cur.country === iso2) return false; // already there
-  if (cur) cur.end = date;
-  state.stays.push({ id: newId(), country: iso2, start: date, end: null });
+  if (cur) { cur.end = date; touch(cur); }
+  state.stays.push(touch({ id: newId(), country: iso2, start: date, end: null }));
   normalizeStays(state);
   return true;
 }
@@ -234,14 +234,14 @@ function setDayCountry(state, dateISO, iso2) {
     if (dateISO < stay.start || dateISO > effEnd) { next.push(stay); continue; }
     // Split the stay around dateISO.
     if (stay.start < dateISO) {
-      next.push({ id: newId(), country: stay.country, start: stay.start, end: addDays(dateISO, -1) });
+      next.push(touch({ id: newId(), country: stay.country, start: stay.start, end: addDays(dateISO, -1) }));
     }
     if (effEnd > dateISO) {
-      next.push({ id: newId(), country: stay.country, start: addDays(dateISO, 1), end: end === null ? null : end });
+      next.push(touch({ id: newId(), country: stay.country, start: addDays(dateISO, 1), end: end === null ? null : end }));
     }
   }
-  if (iso2) next.push({ id: newId(), country: iso2, start: dateISO, end: dateISO });
-  state.stays = next;
+  if (iso2) next.push(touch({ id: newId(), country: iso2, start: dateISO, end: dateISO }));
+  replaceCollection(state, 'stays', next);
   normalizeStays(state);
 }
 
@@ -272,9 +272,9 @@ function normalizeStays(state) {
   }
   // Safety: only one ongoing stay allowed - keep the most recent.
   const ongoing = merged.filter((s) => !s.end).sort((a, b) => b.start.localeCompare(a.start));
-  for (let i = 1; i < ongoing.length; i++) ongoing[i].end = todayISO();
+  for (let i = 1; i < ongoing.length; i++) touch(ongoing[i]).end = todayISO();
   merged.sort((a, b) => a.start.localeCompare(b.start));
-  state.stays = merged;
+  replaceCollection(state, 'stays', merged);
 }
 
 // ---------- trip planning (simulator) ----------

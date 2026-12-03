@@ -24,8 +24,13 @@ const Storage = {
       // { id, country, start, end } — never mixed into real stats.
       plans: [],
       // expenses: money spent, linked to trips.
-      // { id, stayId, date, category, amount, currency, note }
+      // { id, stayId, date, category, amount, currency, note,
+      //   ils, fxRate, fxDate, fxSource }
       expenses: [],
+      // deleted: id -> ISO timestamp. Tombstones. Without these a
+      // merge would resurrect anything you deleted, because the
+      // other side still has it. Pruned after TOMBSTONE_TTL_DAYS.
+      deleted: {},
     };
   },
 
@@ -59,3 +64,49 @@ const Storage = {
     return Object.assign(this.defaultState(), state, { version: 1 });
   },
 };
+
+// ============================================================
+// Record bookkeeping for safe syncing
+// ------------------------------------------------------------
+// Merging two devices without losing anything needs two things
+// on every record: when it last changed, and proof that a
+// missing record was deleted on purpose rather than just absent.
+// ============================================================
+
+const SYNC_COLLECTIONS = ['stays', 'visas', 'plans', 'expenses'];
+const TOMBSTONE_TTL_DAYS = 365;
+
+// Stamp a record as changed now. Call on every create and edit.
+function touch(record) {
+  if (record && typeof record === 'object') record.updatedAt = new Date().toISOString();
+  return record;
+}
+
+// Mark an id as deliberately deleted.
+function tombstone(state, id) {
+  if (!id) return;
+  if (!state.deleted) state.deleted = {};
+  state.deleted[id] = new Date().toISOString();
+}
+
+// Swap a whole collection, tombstoning every id that disappeared.
+// normalizeStays and setDayCountry rebuild the stays array with
+// fresh ids, so without this a merge would bring the pre-split
+// originals straight back.
+function replaceCollection(state, key, nextList) {
+  const gone = new Set((state[key] || []).map((r) => r.id));
+  for (const r of nextList) gone.delete(r.id);
+  for (const id of gone) tombstone(state, id);
+  state[key] = nextList;
+}
+
+// Drop tombstones old enough that no stale copy can still carry
+// the record, so the map doesn't grow forever.
+function pruneTombstones(state) {
+  if (!state.deleted) { state.deleted = {}; return; }
+  const cutoff = Date.now() - TOMBSTONE_TTL_DAYS * 86400000;
+  for (const [id, ts] of Object.entries(state.deleted)) {
+    const t = Date.parse(ts);
+    if (isFinite(t) && t < cutoff) delete state.deleted[id];
+  }
+}

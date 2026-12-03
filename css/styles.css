@@ -340,3 +340,14 @@ main { max-width: 1060px; margin: 0 auto; padding: 0 16px 70px; }
   .cal-day .cal-flag { display: none; }
   .visa-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------- restore points ---------- */
+.snap-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 4px; border-bottom: 1px solid var(--line);
+}
+.snap-row:last-of-type { border-bottom: none; }
+.snap-icon { font-size: 1.2rem; width: 26px; text-align: center; }
+.snap-main { flex: 1; min-width: 0; }
+.snap-label { font-weight: 600; font-size: .88rem; }
+.snap-meta { color: var(--muted); font-size: .74rem; margin-top: 2px; }

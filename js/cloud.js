@@ -21,6 +21,7 @@ const Cloud = {
   init() {
     if (!this.configured() || !window.supabase) { this.syncState = 'off'; return; }
     this.sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    this._loadSyncMark();
     this.syncState = 'out';
     this.sb.auth.onAuthStateChange((_event, session) => {
       const wasLoggedOut = !this.user;
@@ -35,6 +36,11 @@ const Cloud = {
     });
     // Pull newer data when returning to the app.
     window.addEventListener('focus', () => { if (this.user) this.pullIfNewer(); });
+    // Never let a pending push die with the tab.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') this.flush();
+    });
+    window.addEventListener('pagehide', () => this.flush());
   },
 
   // ---------- auth ----------
@@ -80,6 +86,7 @@ const Cloud = {
       });
       if (error) throw error;
       this.lastSyncedAt = now;
+      this._saveSyncMark();
       this.syncState = 'in';
       this._statusMsg = '';
     } catch (e) {
@@ -91,42 +98,25 @@ const Cloud = {
   },
 
   // Debounced push — call this from persist(); groups rapid edits.
-  pushSoon(currentState) {
+  // Reads the live `state` when the timer fires rather than
+  // capturing it: a merge replaces the object, and the captured
+  // one would be the pre-merge copy.
+  pushSoon() {
     if (!this.user) return;
     clearTimeout(this._pushTimer);
-    this._pushTimer = setTimeout(() => this.push(currentState), 1200);
+    this._pushTimer = setTimeout(() => { this._pushTimer = null; this.push(state); }, 1200);
   },
 
-  // On login: decide between cloud data and this device's data.
+  // On login: merge this device and the cloud. Neither side is
+  // thrown away — see mergeStates in js/sync.js.
   async syncOnLogin() {
     try {
       const cloud = await this.fetchCloud();
-      const localEmpty = !state.stays.length && !state.visas.length;
       if (cloud && cloud.data) {
-        const cloudState = Object.assign(Storage.defaultState(), cloud.data);
-        const cloudEmpty = !cloudState.stays.length && !cloudState.visas.length;
-        let useCloud = true;
-        if (!localEmpty && !cloudEmpty &&
-            JSON.stringify(cloudState.stays) !== JSON.stringify(state.stays)) {
-          useCloud = confirm(
-            `Found your cloud data (last saved ${new Date(cloud.updated_at).toLocaleString()}).\n\n` +
-            'OK = load the cloud data on this device (recommended)\n' +
-            'Cancel = keep THIS device\'s data and overwrite the cloud');
-        }
-        if (useCloud && !cloudEmpty) {
-          state = cloudState;
-          Storage.save(state);
-          this.lastSyncedAt = cloud.updated_at;
-          renderAll();
-          if (typeof ensureConversions === 'function') ensureConversions();
-        } else {
-          await this.push(state);
-        }
-      } else if (!localEmpty) {
-        // First login from the device that has the data: seed the cloud.
-        await this.push(state);
+        this.applyCloud(cloud, 'login');
       } else {
-        this.lastSyncedAt = new Date().toISOString();
+        // Nothing in the cloud yet: seed it from this device.
+        await this.push(state);
       }
       this.syncState = 'in';
     } catch (e) {
@@ -137,20 +127,68 @@ const Cloud = {
     if (typeof renderAccountCard === 'function') renderAccountCard();
   },
 
-  // Pull only if the cloud copy is newer than what we last synced.
+  // Fold a fetched cloud copy into local state. Snapshots first,
+  // merges second, and only writes if something actually moved.
+  applyCloud(cloud, trigger) {
+    const before = Snapshots.counts(state);
+    const { state: merged, report } = mergeStates(state, cloud.data);
+    const changed = mergeChangedAnything(report);
+    if (changed) {
+      Snapshots.take(state, 'sync', `before ${trigger} merge`);
+    }
+    state = merged;
+    Storage.save(state);
+    this.lastSyncedAt = cloud.updated_at;
+    this._saveSyncMark();
+    if (changed) {
+      console.info('Cloud merge', trigger, { before, after: Snapshots.counts(state) });
+      renderAll();
+      if (typeof ensureConversions === 'function') ensureConversions();
+    }
+    // Push the union back so the other device converges too.
+    const localOnly = SYNC_COLLECTIONS.some((k) =>
+      (merged[k] || []).length > ((cloud.data && cloud.data[k]) || []).length);
+    if (localOnly) this.pushSoon(state);
+    return changed;
+  },
+
+  // Pull when the cloud copy is newer than what we last synced.
+  // lastSyncedAt is restored from localStorage, so a fresh page
+  // load no longer looks like "never synced" and pulls blindly.
   async pullIfNewer() {
     try {
       const cloud = await this.fetchCloud();
-      if (cloud && cloud.data && (!this.lastSyncedAt || cloud.updated_at > this.lastSyncedAt)) {
-        state = Object.assign(Storage.defaultState(), cloud.data);
-        Storage.save(state);
-        this.lastSyncedAt = cloud.updated_at;
-        renderAll();
-        if (typeof ensureConversions === 'function') ensureConversions();
-        if (typeof renderAccountCard === 'function') renderAccountCard();
-      }
+      if (!cloud || !cloud.data) return;
+      if (this.lastSyncedAt && cloud.updated_at <= this.lastSyncedAt) return;
+      this.applyCloud(cloud, 'refresh');
+      if (typeof renderAccountCard === 'function') renderAccountCard();
     } catch (e) {
       console.error('Cloud pull failed:', e);
     }
+  },
+
+  // ---------- sync mark ----------
+  // Persisted so it survives a reload.
+  MARK_KEY: 'travelTracker.sync.v1',
+  _saveSyncMark() {
+    try {
+      localStorage.setItem(this.MARK_KEY, JSON.stringify({ lastSyncedAt: this.lastSyncedAt }));
+    } catch (e) { /* non-fatal */ }
+  },
+  _loadSyncMark() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(this.MARK_KEY) || 'null');
+      if (raw && raw.lastSyncedAt) this.lastSyncedAt = raw.lastSyncedAt;
+    } catch (e) { /* non-fatal */ }
+  },
+
+  // Send any debounced change immediately. Called when the tab is
+  // hidden or closed — the 1.2s debounce used to drop the last
+  // edit if you closed the tab straight after making it.
+  flush() {
+    if (!this.user || !this._pushTimer) return;
+    clearTimeout(this._pushTimer);
+    this._pushTimer = null;
+    this.push(state);
   },
 };

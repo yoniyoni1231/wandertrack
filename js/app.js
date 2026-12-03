@@ -4,8 +4,9 @@
 
 let state = Storage.load();
 function persist() {
+  Snapshots.takeDaily(state); // one automatic restore point per day
   Storage.save(state);
-  Cloud.pushSoon(state); // no-op when not logged in
+  Cloud.pushSoon(); // no-op when not logged in
 }
 
 // ---------- country catalogue (parsed from the map itself) ----------
@@ -139,6 +140,7 @@ function renderAll() {
   renderPlans();
   renderExpensesTab();
   renderFxCard();
+  renderHistoryCard();
 }
 
 // Fill in shekel conversions after any wholesale state swap —
@@ -149,6 +151,70 @@ function ensureConversions() {
   return FX.backfill(state.expenses)
     .then((n) => { if (n) { persist(); renderAll(); } return n; })
     .catch((e) => { console.warn('FX backfill failed:', e); return 0; });
+}
+
+// ---------- restore points (Settings) ----------
+// Every bulk rewrite of your data takes a snapshot first, so a
+// bad sync or a mistaken import is one click away from undone.
+const SNAP_REASON = {
+  sync: ['🔄', 'Before a cloud sync'],
+  import: ['⬆️', 'Before a backup import'],
+  clear: ['🗑️', 'Before deleting all data'],
+  daily: ['📅', 'Daily restore point'],
+  manual: ['📌', 'Saved by you'],
+};
+
+function renderHistoryCard() {
+  const card = document.getElementById('history-card');
+  if (!card) return;
+  const snaps = Snapshots.all().slice().reverse();
+  const rows = snaps.length ? snaps.map((sn) => {
+    const [icon, label] = SNAP_REASON[sn.reason] || SNAP_REASON.manual;
+    const c = sn.counts || {};
+    return `
+      <div class="snap-row">
+        <div class="snap-icon">${icon}</div>
+        <div class="snap-main">
+          <div class="snap-label">${label}${sn.note ? ` <span class="muted">· ${sn.note}</span>` : ''}</div>
+          <div class="snap-meta">${new Date(sn.at).toLocaleString()} ·
+            ${c.stays || 0} trips · ${c.visas || 0} visas · ${c.plans || 0} plans · ${c.expenses || 0} expenses</div>
+        </div>
+        <button class="btn btn-secondary btn-small" data-restore="${sn.id}">Restore</button>
+      </div>`;
+  }).join('') : '<p class="muted">No restore points yet. One is saved automatically before any sync, import or bulk delete.</p>';
+
+  card.innerHTML = `
+    <h2>🕘 Restore points</h2>
+    <p class="muted">A copy of everything is saved before anything rewrites your data in bulk,
+      plus once a day as you work. Kept on this device only — the last ${Snapshots.MAX}.</p>
+    ${rows}
+    <div class="btn-row">
+      <button id="btn-snap-now" class="btn btn-secondary">📌 Save a restore point now</button>
+    </div>`;
+
+  card.querySelector('#btn-snap-now').onclick = () => {
+    Snapshots.take(state, 'manual', 'saved manually');
+    renderHistoryCard();
+  };
+  card.querySelectorAll('[data-restore]').forEach((b) => {
+    b.onclick = () => {
+      const sn = Snapshots.get(b.dataset.restore);
+      if (!sn) return;
+      const c = sn.counts || {};
+      if (!confirm(`Restore your data as it was on ${new Date(sn.at).toLocaleString()}?
+
+` +
+          `${c.stays || 0} trips · ${c.visas || 0} visas · ${c.plans || 0} plans · ${c.expenses || 0} expenses
+
+` +
+          'Your current data is saved as a restore point first, so this can be undone.')) return;
+      Snapshots.take(state, 'manual', 'before restoring an earlier point');
+      state = Object.assign(Storage.defaultState(), sn.data);
+      persist(); renderAll();
+      if (typeof ensureConversions === 'function') ensureConversions();
+      alert('Restored. ✅');
+    };
+  });
 }
 
 // ---------- exchange-rate status (Settings) ----------
@@ -485,7 +551,7 @@ function upsertVisaFromEditor(rootEl, iso, entryDate) {
     visa = { id: newId(), country: key };
     state.visas.push(visa);
   }
-  Object.assign(visa, { type, days, windowDays, note, entryDate: entryDate || todayISO() });
+  touch(Object.assign(visa, { type, days, windowDays, note, entryDate: entryDate || todayISO() }));
 }
 
 // ============================================================
@@ -761,7 +827,8 @@ function openExpensesModal(stay) {
   });
   m.el.querySelectorAll('[data-edel]').forEach((b) => {
     b.onclick = () => {
-      state.expenses = state.expenses.filter((x) => x.id !== b.dataset.edel);
+      replaceCollection(state, 'expenses',
+        state.expenses.filter((x) => x.id !== b.dataset.edel));
       persist(); renderAll(); m.close(); openExpensesModal(stay);
     };
   });
@@ -841,9 +908,10 @@ function openExpenseForm(stay, exp, opts) {
       record.ils = Math.round(amount * guess.rate * 100) / 100;
     }
     let target;
-    if (isEdit) { target = exp; Object.assign(exp, record); }
-    else { target = Object.assign({ id: newId() }, record); state.expenses.push(target); }
+    if (isEdit) { target = exp; Object.assign(exp, record); touch(exp); }
+    else { target = touch(Object.assign({ id: newId() }, record)); state.expenses.push(target); }
     state.profile.lastCurrency = record.currency;
+    touch(state.profile);
     persist(); renderAll(); m.close();
     if (!globalAdd) openExpensesModal(stay);
     // Then upgrade to the rate for the expense's own date in the
@@ -904,8 +972,8 @@ function renderTrips() {
         (linked ? `\nIts ${linked} expense${linked === 1 ? '' : 's'} will be deleted too.` : '');
       if (confirm(msg)) {
         const linkedIds = new Set((byStay.get(stay.id) || []).map((e) => e.id));
-        state.stays = state.stays.filter((s) => s.id !== stay.id);
-        state.expenses = state.expenses.filter((e) => !linkedIds.has(e.id));
+        replaceCollection(state, 'stays', state.stays.filter((s) => s.id !== stay.id));
+        replaceCollection(state, 'expenses', state.expenses.filter((e) => !linkedIds.has(e.id)));
         persist(); renderAll();
       }
     };
@@ -942,8 +1010,8 @@ function openTripModal(stay, prefillIso) {
     if (!start) { alert('Pick a start date.'); return; }
     if (end && end < start) { alert('End date is before start date.'); return; }
     if (!end && !ongoing.checked) { alert('Pick an end date or tick "ongoing".'); return; }
-    if (isEdit) Object.assign(stay, { country: iso, start, end });
-    else state.stays.push({ id: newId(), country: iso, start, end });
+    if (isEdit) touch(Object.assign(stay, { country: iso, start, end }));
+    else state.stays.push(touch({ id: newId(), country: iso, start, end }));
     normalizeStays(state);
     persist(); renderAll(); m.close();
   };
@@ -991,7 +1059,7 @@ function renderPlans() {
   });
   listEl.querySelectorAll('[data-pdel]').forEach((b) => {
     b.onclick = () => {
-      state.plans = state.plans.filter((p) => p.id !== b.dataset.pdel);
+      replaceCollection(state, 'plans', state.plans.filter((p) => p.id !== b.dataset.pdel));
       persist(); renderAll();
     };
   });
@@ -1060,8 +1128,8 @@ function openPlanModal(plan) {
     if (!iso || iso === 'schengen') { alert('Pick a country.'); return; }
     if (!start || !end) { alert('Pick arrival and leave dates.'); return; }
     if (end < start) { alert('Leave date is before arrival date.'); return; }
-    if (isEdit) Object.assign(plan, { country: iso, start, end });
-    else state.plans.push({ id: newId(), country: iso, start, end });
+    if (isEdit) touch(Object.assign(plan, { country: iso, start, end }));
+    else state.plans.push(touch({ id: newId(), country: iso, start, end }));
     persist(); renderAll(); m.close();
   };
 }
@@ -1094,7 +1162,7 @@ function renderVisas() {
     b.onclick = () => {
       const visa = state.visas.find((v) => v.id === b.dataset.vdel);
       if (confirm(`Stop tracking the ${countryName(visa.country)} visa?`)) {
-        state.visas = state.visas.filter((v) => v.id !== visa.id);
+        replaceCollection(state, 'visas', state.visas.filter((v) => v.id !== visa.id));
         persist(); renderAll();
       }
     };
@@ -1167,7 +1235,7 @@ function openVisaModal(visa) {
     const key = type === 'schengen' ? 'schengen' : iso;
     let target = visa || state.visas.find((v) => v.country === key);
     if (!target) { target = { id: newId(), country: key }; state.visas.push(target); }
-    Object.assign(target, {
+    touch(Object.assign(target, {
       country: key,
       type,
       days: parseInt(m.el.querySelector('#rule-days').value, 10) || 90,
@@ -1175,7 +1243,7 @@ function openVisaModal(visa) {
       note: m.el.querySelector('#rule-note').value.trim(),
       entryDate: m.el.querySelector('#visa-entry').value || null,
       validTo: m.el.querySelector('#visa-validto').value || null,
-    });
+    }));
     persist(); renderAll(); m.close();
   };
 }
@@ -1272,7 +1340,11 @@ function initSettings() {
     .map((iso) => `<option value="${iso}">${COUNTRIES[iso].flag} ${COUNTRIES[iso].name}</option>`);
   sel.innerHTML = opts.join('');
   sel.value = state.profile.passport || 'il';
-  sel.onchange = () => { state.profile.passport = sel.value; persist(); };
+  sel.onchange = () => {
+    state.profile.passport = sel.value;
+    touch(state.profile);
+    persist();
+  };
 
   document.getElementById('btn-export').onclick = () => {
     const blob = new Blob([Storage.exportJSON(state)], { type: 'application/json' });
@@ -1290,6 +1362,7 @@ function initSettings() {
       try {
         const imported = Storage.importJSON(reader.result);
         if (confirm('Replace all current data with this backup?')) {
+          Snapshots.take(state, 'import', 'before importing a backup');
           state = imported;
           persist(); renderAll();
           ensureConversions(); // older backups carry no shekel values
@@ -1305,6 +1378,7 @@ function initSettings() {
   document.getElementById('btn-clear').onclick = () => {
     if (confirm('Delete ALL trips and visas? This cannot be undone.') &&
         confirm('Really sure? Consider exporting a backup first.')) {
+      Snapshots.take(state, 'clear', 'before deleting all data');
       state = Storage.defaultState();
       persist(); renderAll();
     }
@@ -1335,6 +1409,7 @@ function init() {
     const btn = e.target.closest('button[data-view]');
     if (!btn) return;
     state.profile.mapView = btn.dataset.view;
+    touch(state.profile);
     persist();
     applyMapView();
   });
@@ -1358,11 +1433,11 @@ function init() {
   // "Pin" the auto Schengen card into an editable saved visa.
   document.getElementById('visas-list').addEventListener('click', (e) => {
     if (e.target.closest('[data-vauto]')) {
-      state.visas.push({
+      state.visas.push(touch({
         id: newId(), country: 'schengen', type: 'schengen',
         days: SCHENGEN_DAYS, windowDays: SCHENGEN_WINDOW,
         note: '90 days in any 180-day window, all Schengen countries combined',
-      });
+      }));
       persist(); renderAll();
     }
   });
